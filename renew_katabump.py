@@ -27,6 +27,7 @@ from selenium.common.exceptions import TimeoutException, WebDriverException
 # ===================== 配置 =====================
 HEADLESS = os.getenv('HEADLESS', 'false').lower() == 'true'
 ACCOUNTS_ENV = os.getenv('ACCOUNTS') or os.getenv('USERS_JSON', '')
+FORCE_RENEW_NOW = os.getenv('FORCE_RENEW_NOW', '').lower() in ('1', 'true', 'yes')
 PROXY_SERVER = os.getenv('HTTP_PROXY', '')
 HY2_URL = os.getenv('HY2_PROXY_URL', '')
 
@@ -576,10 +577,12 @@ class KataBumpRenew:
                 days_diff = (expiry_date - today).days
                 # 站点只允许“到期前一天”起续期（expiry=14 日 → 13 日可续）。
                 # 每天跑一次，days_diff==1 时动手，既不早退也不漏。
-                if days_diff > 1:
+                if days_diff > 1 and not FORCE_RENEW_NOW:
                     notice = f"⏰ {self.masked}\n📅 未到续期日: {expiry_text}\n🔄 剩余 {days_diff} 天"
                     logger.info(f"ℹ️ {notice}")
                     return True, notice
+                elif days_diff > 1:
+                    logger.info(f"⚡ {self.masked} 强制续期模式，忽略到期日 {expiry_text} (剩余 {days_diff} 天)")
                 elif days_diff < 0:
                     notice = f"⚠️ {self.masked}\n📅 已过期 {abs(days_diff)} 天: {expiry_text}\n⚠️ 可能已被删除!"
                     logger.warning(notice)
