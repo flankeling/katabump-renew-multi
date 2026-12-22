@@ -1,0 +1,124 @@
+name: Node Connectivity Check
+
+on:
+  workflow_dispatch:
+    inputs:
+      node_count:
+        description: '测试前 N 台节点（默认 3）'
+        required: false
+        default: '3'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    env:
+      HOMEIP_URL: ${{ secrets.HOMEIP_URL }}
+      OVPN_URL: ${{ secrets.OVPN_URL }}
+      OVPN_USER: ${{ secrets.OVPN_USER }}
+      OVPN_PASS: ${{ secrets.OVPN_PASS }}
+      NODE_COUNT: ${{ github.event.inputs.node_count || '3' }}
+    steps:
+      - name: Install OpenVPN
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y openvpn jq curl
+          sudo modprobe tun || true
+          if [ ! -e /dev/net/tun ]; then
+            sudo mkdir -p /dev/net
+            sudo mknod /dev/net/tun c 10 200
+            sudo chmod 600 /dev/net/tun
+          fi
+
+      - name: 🔍 拉取并筛选节点
+        run: |
+          python3 - <<'PYEOF'
+          import os, re, socket, concurrent.futures, requests
+          text = requests.get(os.environ['HOMEIP_URL'], timeout=30).text
+          nodes = []
+          for idx, line in enumerate(text.splitlines(), 1):
+              m = re.match(r'\s*(\d{1,3}(?:\.\d{1,3}){3}):(\d+)\s+(\w+)\s+(\w+)', line)
+              if m:
+                  pm = re.search(r'purity=(\d+)', line, re.I)
+                  gm = re.search(r'grade=([A-Za-z])', line, re.I)
+                  score = float(pm.group(1)) if pm else -idx
+                  nodes.append((m.group(1), int(m.group(2)), m.group(3).lower(),
+                                m.group(4).upper(), score, gm.group(1).upper() if gm else ''))
+          print(f'📋 拉取到 {len(nodes)} 个节点')
+          def probe(n):
+              s = socket.socket(); s.settimeout(5)
+              try:
+                  s.connect((n[0], n[1])); return (True, n)
+              except Exception:
+                  return (False, n)
+              finally:
+                  try: s.close()
+                  except Exception: pass
+          tcp = [n for n in nodes if n[2] == 'tcp']
+          with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+              alive = [n for ok, n in ex.map(probe, tcp) if ok]
+          print(f'✅ TCP 测活 {len(alive)}/{len(tcp)}')
+          alive.sort(key=lambda n: -n[4])
+          with open('/tmp/alive_nodes.txt', 'w') as f:
+              for n in alive:
+                  f.write(f'{n[0]} {n[1]} {n[2]} {n[3]}\n')
+          PYEOF
+
+      - name: 🔗 逐台测试网站连通性
+        run: |
+          curl -fsSL "$OVPN_URL" -o /tmp/base.ovpn
+          grep -q '^client' /tmp/base.ovpn || { echo "❌ ovpn 配置无效"; exit 1; }
+          printf '%s\n%s\n' "${OVPN_USER:-vpn}" "${OVPN_PASS:-vpn}" > /tmp/ovpn_auth.txt
+          chmod 600 /tmp/ovpn_auth.txt
+          mask() { sed -E 's/\b([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\.[0-9]{1,3}\b/\1.x/g'; }
+          orig_ip=$(curl -s --max-time 10 https://api.ip.sb/ip || true)
+          echo "🌐 原始出口IP: $(printf '%s' "$orig_ip" | mask)"
+          n=0
+          while read -r ip port proto cc; do
+            [ -z "$ip" ] && continue
+            [ "$n" -ge "$NODE_COUNT" ] && break
+            n=$((n + 1))
+            masked="${ip%.*}.x"
+            echo ""
+            echo "===== #$n $proto/$cc $masked:$port ====="
+            sed -e "s|^proto .*|proto $proto|" \
+                -e "s|^remote .*|remote $ip $port|" \
+                -e 's|^auth-user-pass$|auth-user-pass /tmp/ovpn_auth.txt|' \
+                /tmp/base.ovpn > /tmp/try.ovpn
+            grep -q '^redirect-gateway' /tmp/try.ovpn || echo 'redirect-gateway def1' >> /tmp/try.ovpn
+            sudo openvpn --config /tmp/try.ovpn --dev tun0 --script-security 2 \
+              --log /tmp/ovpn_try.log --verb 3 --daemon
+            ok=0
+            for i in $(seq 1 12); do
+              if ip link show tun0 >/dev/null 2>&1; then
+                sleep 2
+                new_ip=$(curl -s --max-time 6 https://api.ip.sb/ip || true)
+                if [ -n "$new_ip" ] && [ "$new_ip" != "$orig_ip" ]; then
+                  ok=1
+                  break
+                fi
+              fi
+              sleep 1
+            done
+            if [ "$ok" != "1" ]; then
+              echo "❌ VPN 未连上"
+              tail -6 /tmp/ovpn_try.log | mask || true
+            else
+              echo "✅ VPN 已连上, 出口 $(printf '%s' "$new_ip" | mask)"
+              sleep 2
+              echo "🌐 站点测试:"
+              curl -sS -o /dev/null -w '   HTTP %{http_code} | 耗时 %{time_total}s | 服务器 %{server_name}\n' \
+                --max-time 15 https://dashboard.katabump.com/auth/login 2>&1 | mask || echo '   ❌ 请求失败/断连'
+              echo "🌐 二次测试:"
+              curl -sS -o /dev/null -w '   HTTP %{http_code} | 耗时 %{time_total}s\n' \
+                --max-time 15 https://dashboard.katabump.com/auth/login 2>&1 | mask || echo '   ❌ 请求失败/断连'
+            fi
+            sudo pkill -x openvpn || true
+            sudo ip link delete tun0 2>/dev/null || true
+            sleep 2
+          done < /tmp/alive_nodes.txt
+          echo ""
+          echo "🏁 节点连通性检查完成"
