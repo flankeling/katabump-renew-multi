@@ -1,0 +1,11 @@
+{
+  "_comment": "把本文件内容（去掉 _comment）压缩成一行，粘贴到 GitHub Secret  KB_ACCOUNTS 里。不要把这个文件改成真实密码后提交。",
+  "accounts": [
+    {
+      "label": "my-bot",
+      "email": "you@example.com",
+      "password": "REPLACE_ME",
+      "server_url": "https://dashboard.katabump.com/servers/edit?id=123456"
+    }
+  ]
+}
