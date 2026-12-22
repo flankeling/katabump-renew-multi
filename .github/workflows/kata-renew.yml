@@ -39,11 +39,10 @@ jobs:
     needs: pre-check
     if: needs.pre-check.outputs.should_run == 'true'
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       ACCOUNTS: ${{ secrets.ACCOUNTS }}
       USERS_JSON: ${{ secrets.USERS_JSON }}
-      HY2_PROXY_URL: ${{ secrets.HY2_PROXY_URL }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
       BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
@@ -59,10 +58,11 @@ jobs:
         run: |
           pip install -r requirements.txt
           sudo apt-get update -qq
-          sudo apt-get install -y xvfb libnss3 libatk1.0-0 libatk-bridge2.0-0 \
+          sudo apt-get install -y xvfb x11-utils xdotool scrot jq \
+            libnss3 libatk1.0-0 libatk-bridge2.0-0 \
             libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 \
             libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2 \
-            wget curl openvpn xdotool
+            wget curl openvpn
           # 确保 TUN 设备可用(GitHub Runner 默认可能缺失)
           sudo modprobe tun || true
           if [ ! -e /dev/net/tun ]; then
@@ -70,13 +70,6 @@ jobs:
             sudo mknod /dev/net/tun c 10 200
             sudo chmod 600 /dev/net/tun
           fi
-      - name: Install sing-box
-        run: |
-          wget -qO sb.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v1.11.7/sing-box-1.11.7-linux-amd64.tar.gz"
-          tar -xzf sb.tar.gz
-          mv sing-box-*/sing-box ./sing-box
-          chmod +x ./sing-box
-          echo "sing-box ready"
       - name: Get Chrome version
         id: get_version
         run: |
@@ -87,34 +80,42 @@ jobs:
           : "${CHROME_VERSION:=136}"
           echo "Detected: $CHROME_VERSION"
           echo "CHROME_VERSION=$CHROME_VERSION" >> $GITHUB_ENV
-      - name: 🔍 拉取家宽节点并筛选(可选 HOMEIP_URL)
+      - name: 🔍 拉取家宽节点并筛选(TCP优先, 纯净度优先, 连通即止)
         env:
           HOMEIP_URL: ${{ secrets.HOMEIP_URL }}
           OVPN_URL: ${{ secrets.OVPN_URL }}
         run: |
           python3 - <<'PYEOF'
           import os, re, socket, concurrent.futures, requests
-          home = os.environ.get('HOMEIP_URL', '').strip()
-          ovpn_url = os.environ.get('OVPN_URL', '').strip()
-          if not ovpn_url:
-              print('❌ 缺少 OVPN_URL Secret')
-              raise SystemExit(1)
-          if not home:
-              # 仅提供 OVPN_URL 时，直接使用模板自带的 remote，不做节点替换
-              print('ℹ️ 未配置 HOMEIP_URL，使用 OVPN_URL 内置节点')
-              open('/tmp/alive_nodes.txt', 'w').close()
-              raise SystemExit(0)
-          text = requests.get(home, timeout=30).text
           nodes = []
-          for idx, line in enumerate(text.splitlines()):
-              m = re.match(r'\s*(\d{1,3}(?:\.\d{1,3}){3}):(\d+)\s+(\w+)\s+(\w+)', line)
-              if m:
-                  pm = re.search(r'purity=(\d+)', line)
-                  purity = int(pm.group(1)) if pm else -idx
-                  nodes.append((m.group(1), int(m.group(2)), m.group(3).lower(), m.group(4).upper(), purity))
+          try:
+              text = requests.get(os.environ['HOMEIP_URL'], timeout=30).text
+              for idx, line in enumerate(text.splitlines(), 1):
+                  m = re.match(r'\s*(\d{1,3}(?:\.\d{1,3}){3}):(\d+)\s+(\w+)\s+(\w+)', line)
+                  if m:
+                      pm = re.search(r'purity=(\d+)', line, re.I)
+                      gm = re.search(r'grade=([A-Za-z])', line, re.I)
+                      score = float(pm.group(1)) if pm else -idx
+                      grade = gm.group(1).upper() if gm else ''
+                      nodes.append((m.group(1), int(m.group(2)), m.group(3).lower(),
+                                    m.group(4).upper(), score, grade))
+              print(f'📋 从节点列表拉取到 {len(nodes)} 个节点')
+          except Exception as e:
+              print(f'⚠️ 节点列表拉取失败: {e}')
+
+          if not nodes:
+              print('⚠️ 节点列表为空，回退到 OVPN_URL 里的单个节点')
+              ovpn = requests.get(os.environ['OVPN_URL'], timeout=30).text
+              rm = re.search(r'^remote\s+(\d{1,3}(?:\.\d{1,3}){3})\s+(\d+)', ovpn, re.M)
+              pm = re.search(r'^proto\s+(\w+)', ovpn, re.M)
+              if not rm:
+                  print('❌ OVPN 配置中未找到 remote')
+                  raise SystemExit(1)
+              proto = pm.group(1).lower() if pm else 'tcp'
+              nodes.append((rm.group(1), int(rm.group(2)), proto, 'JP', 0, ''))
           tcp_nodes = [n for n in nodes if n[2] == 'tcp']
           udp_nodes = [n for n in nodes if n[2] == 'udp']
-          print(f'📋 拉取到 {len(nodes)} 个节点: tcp {len(tcp_nodes)} / udp {len(udp_nodes)}')
+          print(f'📋 最终候选源: {len(nodes)} 个节点: tcp {len(tcp_nodes)} / udp {len(udp_nodes)}')
 
           def probe(node):
               s = socket.socket()
@@ -133,107 +134,117 @@ jobs:
           print(f'✅ TCP 测活通过 {len(tcp_alive)}/{len(tcp_nodes)}')
 
           rank = {'JP': 0, 'KR': 1, 'TH': 2, 'VN': 3}
-          cand = list(udp_nodes) + list(tcp_alive)
+          cand = list(tcp_alive) + list(udp_nodes)
           cand.sort(key=lambda n: (0 if n[2] == 'tcp' else 1, -n[4], rank.get(n[3], 9)))
           if not cand:
               print('❌ 无候选节点,退出')
               raise SystemExit(1)
-          print(f'🎯 候选 {len(cand)} 个(TCP优先, 纯净度降序):')
+          print(f'🎯 候选 {len(cand)} 个(TCP优先, 纯净度降序, 国家次之):')
           for idx, n in enumerate(cand, 1):
-              print(f'   #{idx} {n[2]} {n[3]} {n[0].rsplit(".", 1)[0]}.x:{n[1]} purity={n[4]}')
+              print(f'   #{idx} {n[2]} {n[3]} 纯净度{n[4]:g} {n[5]} {n[0].rsplit(".", 1)[0]}.x:{n[1]}')
           with open('/tmp/alive_nodes.txt', 'w') as f:
               for n in cand:
                   f.write(f'{n[0]} {n[1]} {n[2]} {n[3]}\n')
           PYEOF
 
-      - name: 🔗 家宽 OpenVPN 建隧道(出口 IP 校验)
+      - name: 🔗 连接节点并执行续期(登录/Turnstile失败自动换节点, 最多3台)
         env:
           OVPN_URL: ${{ secrets.OVPN_URL }}
           OVPN_USER: ${{ secrets.OVPN_USER }}
           OVPN_PASS: ${{ secrets.OVPN_PASS }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          HEADLESS: 'false'
+          CHROME_VERSION: ${{ env.CHROME_VERSION }}
         run: |
-          curl -fsSL --max-time 30 "$OVPN_URL" -o /tmp/base.ovpn
+          set -u
+          MAX_NODE_TRIES=3
+          curl -fsSL "$OVPN_URL" -o /tmp/base.ovpn
           grep -q '^client' /tmp/base.ovpn || { echo "❌ ovpn 配置无效"; exit 1; }
-          if [ -n "$OVPN_USER" ]; then
-            printf '%s\n%s\n' "$OVPN_USER" "${OVPN_PASS:-$OVPN_USER}" > /tmp/ovpn_auth_1.txt
-            AUTH_FILES="/tmp/ovpn_auth_1.txt"
-          else
-            # 模板注释为 vpn/vpn，用户确认大写 VPN/VPN，两者均尝试
-            printf 'vpn\nvpn\n' > /tmp/ovpn_auth_1.txt
-            printf 'VPN\nVPN\n' > /tmp/ovpn_auth_2.txt
-            AUTH_FILES="/tmp/ovpn_auth_1.txt /tmp/ovpn_auth_2.txt"
-          fi
-          chmod 600 /tmp/ovpn_auth_*.txt
+          printf '%s\n%s\n' "${OVPN_USER:-vpn}" "${OVPN_PASS:-vpn}" > /tmp/ovpn_auth.txt
+          chmod 600 /tmp/ovpn_auth.txt
+          mask() { sed -E 's/\b([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\.[0-9]{1,3}\b/\1.x/g'; }
           orig_ip=$(curl -s --max-time 10 https://api.ip.sb/ip || true)
-          echo "🌐 原始出口IP: ${orig_ip:-unknown}"
-
-          connected=0
-          try_node() {
-            local proto="$1" ip="$2" port="$3"
-            local masked="${ip%.*}.x"
-            for auth in $AUTH_FILES; do
-              echo "🔌 尝试 ${proto:-模板} $masked:${port:-默认} (${auth##*/})"
-              if [ -n "$ip" ]; then
-                sed -e "s|^proto .*|proto $proto|" \
-                    -e "s|^remote .*|remote $ip $port|" \
-                    -e "s|^auth-user-pass$|auth-user-pass $auth|" \
-                    /tmp/base.ovpn > /tmp/try.ovpn
-              else
-                sed -e "s|^auth-user-pass$|auth-user-pass $auth|" \
-                    /tmp/base.ovpn > /tmp/try.ovpn
-              fi
-              grep -q '^redirect-gateway' /tmp/try.ovpn || echo 'redirect-gateway def1' >> /tmp/try.ovpn
-              sudo openvpn --config /tmp/try.ovpn --dev tun0 --script-security 2 \
-                --log /tmp/ovpn_try.log --verb 3 --daemon
-              for i in $(seq 1 12); do
-                if grep -q 'AUTH_FAILED' /tmp/ovpn_try.log 2>/dev/null; then
-                  echo "⚠️ 认证失败,切换凭据"
+          echo "🌐 原始出口IP: $(printf '%s' "$orig_ip" | mask)"
+          renew_done=0
+          app_tries=0
+          last_rc=0
+          while read -r ip port proto cc; do
+            [ -z "$ip" ] && continue
+            if [ "$app_tries" -ge "$MAX_NODE_TRIES" ]; then break; fi
+            masked="${ip%.*}.x"
+            echo "🔌 尝试 $proto/$cc $masked:$port"
+            sed -e "s|^proto .*|proto $proto|" \
+                -e "s|^remote .*|remote $ip $port|" \
+                -e 's|^auth-user-pass$|auth-user-pass /tmp/ovpn_auth.txt|' \
+                /tmp/base.ovpn > /tmp/try.ovpn
+            echo 'redirect-gateway def1' >> /tmp/try.ovpn
+            sudo openvpn --config /tmp/try.ovpn --dev tun0 --script-security 2 \
+              --log /tmp/ovpn_try.log --verb 3 --daemon
+            connected=0
+            for i in $(seq 1 12); do
+              if ip link show tun0 >/dev/null 2>&1; then
+                sleep 2
+                new_ip=$(curl -s --max-time 6 https://api.ip.sb/ip || true)
+                if [ -n "$new_ip" ] && [ "$new_ip" != "$orig_ip" ]; then
+                  echo "✅ 已连接 $proto $masked:$port 出口IP变化: $(printf '%s' "$new_ip" | mask)"
+                  connected=1
                   break
                 fi
-                if ip link show tun0 >/dev/null 2>&1; then
-                  sleep 2
-                  new_ip=$(curl -s --max-time 6 https://api.ip.sb/ip || true)
-                  if [ -n "$new_ip" ] && [ "$new_ip" != "$orig_ip" ]; then
-                    echo "✅ 已连接 $masked 出口IP已变化"
-                    return 0
-                  fi
-                fi
-                sleep 1
-              done
-              echo "❌ 尝试失败,日志尾部:"
-              tail -8 /tmp/ovpn_try.log 2>/dev/null || true
+              fi
+              sleep 1
+            done
+            if [ "$connected" != "1" ]; then
+              echo "❌ $proto $masked:$port 失败,日志尾部:"
+              tail -8 /tmp/ovpn_try.log 2>/dev/null | mask || true
               sudo pkill -x openvpn || true
               sudo ip link delete tun0 2>/dev/null || true
               sleep 2
-            done
-            return 1
-          }
-
-          if [ -s /tmp/alive_nodes.txt ]; then
-            while read -r ip port proto cc; do
-              [ -z "$ip" ] && continue
-              if try_node "$proto" "$ip" "$port"; then connected=1; break; fi
-            done < /tmp/alive_nodes.txt
+              continue
+            fi
+            sleep 3
+            echo "🌐 节点出口IP: $(curl -s --max-time 15 https://api.ip.sb/ip | mask)"
+            app_tries=$((app_tries + 1))
+            echo "🚀 运行续期脚本(节点尝试 $app_tries/$MAX_NODE_TRIES)"
+            rc=0
+            NODE_FAILOVER=1 xvfb-run --auto-servernum python3 renew_katabump.py || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              renew_done=1
+              break
+            fi
+            if [ "$rc" -eq 42 ]; then
+              echo "🔁 该节点登录/验证未通过(疑似出口被 Turnstile 拦截), 切换下一台节点"
+              pkill -f chromedriver || true
+              pkill -f chrome || true
+              pkill -f Xvfb || true
+              sudo pkill -x openvpn || true
+              sudo ip link delete tun0 2>/dev/null || true
+              sleep 3
+              continue
+            fi
+            echo "❌ 续期脚本异常退出 (rc=$rc), 不再切换节点"
+            last_rc=$rc
+            break
+          done < /tmp/alive_nodes.txt
+          if [ "$renew_done" = "1" ]; then
+            exit 0
+          fi
+          if [ "$last_rc" -ne 0 ]; then
+            exit "$last_rc"
+          fi
+          if [ "$app_tries" -eq 0 ]; then
+            msg="❌ 续期失败:所有家宽节点连接失败"
           else
-            if try_node "" "" ""; then connected=1; fi
+            msg="❌ 续期失败:已尝试 ${app_tries} 台节点,登录/Turnstile 均未通过"
           fi
-          if [ "$connected" != "1" ]; then
-            echo "❌ 所有家宽节点均连接失败"
-            exit 1
+          echo "$msg"
+          if [ -n "$TG_BOT_TOKEN" ] && curl -fsS -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/sendMessage" \
+            -d "chat_id=$TG_CHAT_ID" -d "text=$msg" -o /tmp/tg_resp.json \
+            && [ "$(jq -r '.ok' /tmp/tg_resp.json 2>/dev/null)" = "true" ]; then
+            echo 1 > /tmp/tg_notified
           fi
-          sleep 3
-          echo "🌐 最终出口IP: $(curl -s --max-time 15 https://api.ip.sb/ip)"
+          exit 1
 
-      - name: Start Xvfb
-        run: Xvfb :99 -ac &
-      - name: Random delay
-        run: sleep $((RANDOM % 60))
-      - name: Run Renew
-        env:
-          DISPLAY: ':99'
-          HEADLESS: 'false'
-          CHROME_VERSION: ${{ env.CHROME_VERSION }}
-        run: python renew_katabump.py
       - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -246,7 +257,11 @@ jobs:
         if: always()
         run: |
           sudo pkill -x openvpn || true
-          sudo rm -f /tmp/base.ovpn /tmp/try.ovpn /tmp/ovpn_auth_*.txt /tmp/alive_nodes.txt /tmp/ovpn_*.log || true
+          pkill -f chromedriver || true
+          pkill -f chrome || true
+          pkill -f Xvfb || true
+          sudo rm -f /tmp/base.ovpn /tmp/try.ovpn /tmp/ovpn_auth.txt /tmp/ovpn_auth_*.txt \
+            /tmp/alive_nodes.txt /tmp/ovpn_*.log /tmp/tg_resp.json || true
       - name: Update time.txt / clear FORCE_RENEW
         if: always()
         run: |
