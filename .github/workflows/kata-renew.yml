@@ -38,7 +38,7 @@ jobs:
   renew:
     needs: pre-check
     if: needs.pre-check.outputs.should_run == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
       ACCOUNTS: ${{ secrets.ACCOUNTS }}
@@ -154,8 +154,16 @@ jobs:
         run: |
           curl -fsSL --max-time 30 "$OVPN_URL" -o /tmp/base.ovpn
           grep -q '^client' /tmp/base.ovpn || { echo "❌ ovpn 配置无效"; exit 1; }
-          printf '%s\n%s\n' "${OVPN_USER:-vpn}" "${OVPN_PASS:-vpn}" > /tmp/ovpn_auth.txt
-          chmod 600 /tmp/ovpn_auth.txt
+          if [ -n "$OVPN_USER" ]; then
+            printf '%s\n%s\n' "$OVPN_USER" "${OVPN_PASS:-$OVPN_USER}" > /tmp/ovpn_auth_1.txt
+            AUTH_FILES="/tmp/ovpn_auth_1.txt"
+          else
+            # 模板注释为 vpn/vpn，用户确认大写 VPN/VPN，两者均尝试
+            printf 'vpn\nvpn\n' > /tmp/ovpn_auth_1.txt
+            printf 'VPN\nVPN\n' > /tmp/ovpn_auth_2.txt
+            AUTH_FILES="/tmp/ovpn_auth_1.txt /tmp/ovpn_auth_2.txt"
+          fi
+          chmod 600 /tmp/ovpn_auth_*.txt
           orig_ip=$(curl -s --max-time 10 https://api.ip.sb/ip || true)
           echo "🌐 原始出口IP: ${orig_ip:-unknown}"
 
@@ -163,35 +171,41 @@ jobs:
           try_node() {
             local proto="$1" ip="$2" port="$3"
             local masked="${ip%.*}.x"
-            echo "🔌 尝试 ${proto:-模板} $masked:${port:-默认}"
-            if [ -n "$ip" ]; then
-              sed -e "s|^proto .*|proto $proto|" \
-                  -e "s|^remote .*|remote $ip $port|" \
-                  -e 's|^auth-user-pass$|auth-user-pass /tmp/ovpn_auth.txt|' \
-                  /tmp/base.ovpn > /tmp/try.ovpn
-            else
-              sed -e 's|^auth-user-pass$|auth-user-pass /tmp/ovpn_auth.txt|' \
-                  /tmp/base.ovpn > /tmp/try.ovpn
-            fi
-            grep -q '^redirect-gateway' /tmp/try.ovpn || echo 'redirect-gateway def1' >> /tmp/try.ovpn
-            sudo openvpn --config /tmp/try.ovpn --dev tun0 --script-security 2 \
-              --log /tmp/ovpn_try.log --verb 3 --daemon
-            for i in $(seq 1 12); do
-              if ip link show tun0 >/dev/null 2>&1; then
-                sleep 2
-                new_ip=$(curl -s --max-time 6 https://api.ip.sb/ip || true)
-                if [ -n "$new_ip" ] && [ "$new_ip" != "$orig_ip" ]; then
-                  echo "✅ 已连接 $masked 出口IP已变化"
-                  return 0
-                fi
+            for auth in $AUTH_FILES; do
+              echo "🔌 尝试 ${proto:-模板} $masked:${port:-默认} (${auth##*/})"
+              if [ -n "$ip" ]; then
+                sed -e "s|^proto .*|proto $proto|" \
+                    -e "s|^remote .*|remote $ip $port|" \
+                    -e "s|^auth-user-pass$|auth-user-pass $auth|" \
+                    /tmp/base.ovpn > /tmp/try.ovpn
+              else
+                sed -e "s|^auth-user-pass$|auth-user-pass $auth|" \
+                    /tmp/base.ovpn > /tmp/try.ovpn
               fi
-              sleep 1
+              grep -q '^redirect-gateway' /tmp/try.ovpn || echo 'redirect-gateway def1' >> /tmp/try.ovpn
+              sudo openvpn --config /tmp/try.ovpn --dev tun0 --script-security 2 \
+                --log /tmp/ovpn_try.log --verb 3 --daemon
+              for i in $(seq 1 12); do
+                if grep -q 'AUTH_FAILED' /tmp/ovpn_try.log 2>/dev/null; then
+                  echo "⚠️ 认证失败,切换凭据"
+                  break
+                fi
+                if ip link show tun0 >/dev/null 2>&1; then
+                  sleep 2
+                  new_ip=$(curl -s --max-time 6 https://api.ip.sb/ip || true)
+                  if [ -n "$new_ip" ] && [ "$new_ip" != "$orig_ip" ]; then
+                    echo "✅ 已连接 $masked 出口IP已变化"
+                    return 0
+                  fi
+                fi
+                sleep 1
+              done
+              echo "❌ 尝试失败,日志尾部:"
+              tail -8 /tmp/ovpn_try.log 2>/dev/null || true
+              sudo pkill -x openvpn || true
+              sudo ip link delete tun0 2>/dev/null || true
+              sleep 2
             done
-            echo "❌ 节点失败,日志尾部:"
-            tail -8 /tmp/ovpn_try.log 2>/dev/null || true
-            sudo pkill -x openvpn || true
-            sudo ip link delete tun0 2>/dev/null || true
-            sleep 2
             return 1
           }
 
@@ -232,7 +246,7 @@ jobs:
         if: always()
         run: |
           sudo pkill -x openvpn || true
-          sudo rm -f /tmp/base.ovpn /tmp/try.ovpn /tmp/ovpn_auth.txt /tmp/alive_nodes.txt /tmp/ovpn_*.log || true
+          sudo rm -f /tmp/base.ovpn /tmp/try.ovpn /tmp/ovpn_auth_*.txt /tmp/alive_nodes.txt /tmp/ovpn_*.log || true
       - name: Update time.txt / clear FORCE_RENEW
         if: always()
         run: |
