@@ -1,4 +1,2 @@
-undetected-chromedriver
-selenium
-requests
-python-dotenv
+# 唯一运行依赖：Playwright（用 CDP 连接系统里已有的真实 Chrome，不下载 Chromium）
+playwright>=1.49,<2
