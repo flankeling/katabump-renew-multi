@@ -26,7 +26,7 @@ from selenium.common.exceptions import TimeoutException, WebDriverException
 
 # ===================== 配置 =====================
 HEADLESS = os.getenv('HEADLESS', 'false').lower() == 'true'
-ACCOUNTS_ENV = os.getenv('ACCOUNTS', os.getenv('USERS_JSON', ''))
+ACCOUNTS_ENV = os.getenv('ACCOUNTS') or os.getenv('USERS_JSON', '')
 PROXY_SERVER = os.getenv('HTTP_PROXY', '')
 HY2_URL = os.getenv('HY2_PROXY_URL', '')
 
