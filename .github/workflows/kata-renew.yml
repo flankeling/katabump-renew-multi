@@ -178,7 +178,7 @@ jobs:
                 -e "s|^remote .*|remote $ip $port|" \
                 -e 's|^auth-user-pass$|auth-user-pass /tmp/ovpn_auth.txt|' \
                 /tmp/base.ovpn > /tmp/try.ovpn
-            echo 'redirect-gateway def1' >> /tmp/try.ovpn
+            grep -q '^redirect-gateway' /tmp/try.ovpn || echo 'redirect-gateway def1' >> /tmp/try.ovpn
             sudo openvpn --config /tmp/try.ovpn --dev tun0 --script-security 2 \
               --log /tmp/ovpn_try.log --verb 3 --daemon
             connected=0
