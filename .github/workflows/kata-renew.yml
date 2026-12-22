@@ -7,6 +7,10 @@ on:
         description: '只测前 N 个账号（留空/0 = 全部 4 台）'
         required: false
         default: '0'
+      force_renew:
+        description: '忽略到期日强制点 Renew（1 = 强制）'
+        required: false
+        default: '0'
   schedule:
     - cron: "30 2 * * *"
 
@@ -49,6 +53,7 @@ jobs:
       ACCOUNTS: ${{ secrets.ACCOUNTS }}
       USERS_JSON: ${{ secrets.USERS_JSON }}
       ACCOUNT_LIMIT: ${{ github.event.inputs.account_limit || '0' }}
+      FORCE_RENEW_NOW: ${{ github.event.inputs.force_renew || '0' }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
       BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
