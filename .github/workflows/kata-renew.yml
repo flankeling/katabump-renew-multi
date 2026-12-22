@@ -38,8 +38,8 @@ jobs:
   renew:
     needs: pre-check
     if: needs.pre-check.outputs.should_run == 'true'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       ACCOUNTS: ${{ secrets.ACCOUNTS }}
       USERS_JSON: ${{ secrets.USERS_JSON }}
@@ -61,7 +61,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y xvfb libnss3 libatk1.0-0 libatk-bridge2.0-0 \
             libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 \
-            libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2 wget
+            libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2 \
+            wget curl openvpn
+          # 确保 TUN 设备可用(GitHub Runner 默认可能缺失)
+          sudo modprobe tun || true
+          if [ ! -e /dev/net/tun ]; then
+            sudo mkdir -p /dev/net
+            sudo mknod /dev/net/tun c 10 200
+            sudo chmod 600 /dev/net/tun
+          fi
       - name: Install sing-box
         run: |
           wget -qO sb.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v1.11.7/sing-box-1.11.7-linux-amd64.tar.gz"
@@ -79,6 +87,129 @@ jobs:
           : "${CHROME_VERSION:=136}"
           echo "Detected: $CHROME_VERSION"
           echo "CHROME_VERSION=$CHROME_VERSION" >> $GITHUB_ENV
+      - name: 🔍 拉取家宽节点并筛选(可选 HOMEIP_URL)
+        env:
+          HOMEIP_URL: ${{ secrets.HOMEIP_URL }}
+          OVPN_URL: ${{ secrets.OVPN_URL }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, re, socket, concurrent.futures, requests
+          home = os.environ.get('HOMEIP_URL', '').strip()
+          ovpn_url = os.environ.get('OVPN_URL', '').strip()
+          if not ovpn_url:
+              print('❌ 缺少 OVPN_URL Secret')
+              raise SystemExit(1)
+          if not home:
+              # 仅提供 OVPN_URL 时，直接使用模板自带的 remote，不做节点替换
+              print('ℹ️ 未配置 HOMEIP_URL，使用 OVPN_URL 内置节点')
+              open('/tmp/alive_nodes.txt', 'w').close()
+              raise SystemExit(0)
+          text = requests.get(home, timeout=30).text
+          nodes = []
+          for idx, line in enumerate(text.splitlines()):
+              m = re.match(r'\s*(\d{1,3}(?:\.\d{1,3}){3}):(\d+)\s+(\w+)\s+(\w+)', line)
+              if m:
+                  pm = re.search(r'purity=(\d+)', line)
+                  purity = int(pm.group(1)) if pm else -idx
+                  nodes.append((m.group(1), int(m.group(2)), m.group(3).lower(), m.group(4).upper(), purity))
+          tcp_nodes = [n for n in nodes if n[2] == 'tcp']
+          udp_nodes = [n for n in nodes if n[2] == 'udp']
+          print(f'📋 拉取到 {len(nodes)} 个节点: tcp {len(tcp_nodes)} / udp {len(udp_nodes)}')
+
+          def probe(node):
+              s = socket.socket()
+              s.settimeout(5)
+              try:
+                  s.connect((node[0], node[1]))
+                  return (True, node)
+              except Exception:
+                  return (False, node)
+              finally:
+                  try: s.close()
+                  except Exception: pass
+
+          with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+              tcp_alive = [n for ok, n in ex.map(probe, tcp_nodes) if ok]
+          print(f'✅ TCP 测活通过 {len(tcp_alive)}/{len(tcp_nodes)}')
+
+          rank = {'JP': 0, 'KR': 1, 'TH': 2, 'VN': 3}
+          cand = list(udp_nodes) + list(tcp_alive)
+          cand.sort(key=lambda n: (0 if n[2] == 'tcp' else 1, -n[4], rank.get(n[3], 9)))
+          if not cand:
+              print('❌ 无候选节点,退出')
+              raise SystemExit(1)
+          print(f'🎯 候选 {len(cand)} 个(TCP优先, 纯净度降序):')
+          for idx, n in enumerate(cand, 1):
+              print(f'   #{idx} {n[2]} {n[3]} {n[0].rsplit(".", 1)[0]}.x:{n[1]} purity={n[4]}')
+          with open('/tmp/alive_nodes.txt', 'w') as f:
+              for n in cand:
+                  f.write(f'{n[0]} {n[1]} {n[2]} {n[3]}\n')
+          PYEOF
+
+      - name: 🔗 家宽 OpenVPN 建隧道(出口 IP 校验)
+        env:
+          OVPN_URL: ${{ secrets.OVPN_URL }}
+          OVPN_USER: ${{ secrets.OVPN_USER }}
+          OVPN_PASS: ${{ secrets.OVPN_PASS }}
+        run: |
+          curl -fsSL --max-time 30 "$OVPN_URL" -o /tmp/base.ovpn
+          grep -q '^client' /tmp/base.ovpn || { echo "❌ ovpn 配置无效"; exit 1; }
+          printf '%s\n%s\n' "${OVPN_USER:-vpn}" "${OVPN_PASS:-vpn}" > /tmp/ovpn_auth.txt
+          chmod 600 /tmp/ovpn_auth.txt
+          orig_ip=$(curl -s --max-time 10 https://api.ip.sb/ip || true)
+          echo "🌐 原始出口IP: ${orig_ip:-unknown}"
+
+          connected=0
+          try_node() {
+            local proto="$1" ip="$2" port="$3"
+            local masked="${ip%.*}.x"
+            echo "🔌 尝试 ${proto:-模板} $masked:${port:-默认}"
+            if [ -n "$ip" ]; then
+              sed -e "s|^proto .*|proto $proto|" \
+                  -e "s|^remote .*|remote $ip $port|" \
+                  -e 's|^auth-user-pass$|auth-user-pass /tmp/ovpn_auth.txt|' \
+                  /tmp/base.ovpn > /tmp/try.ovpn
+            else
+              sed -e 's|^auth-user-pass$|auth-user-pass /tmp/ovpn_auth.txt|' \
+                  /tmp/base.ovpn > /tmp/try.ovpn
+            fi
+            grep -q '^redirect-gateway' /tmp/try.ovpn || echo 'redirect-gateway def1' >> /tmp/try.ovpn
+            sudo openvpn --config /tmp/try.ovpn --dev tun0 --script-security 2 \
+              --log /tmp/ovpn_try.log --verb 3 --daemon
+            for i in $(seq 1 12); do
+              if ip link show tun0 >/dev/null 2>&1; then
+                sleep 2
+                new_ip=$(curl -s --max-time 6 https://api.ip.sb/ip || true)
+                if [ -n "$new_ip" ] && [ "$new_ip" != "$orig_ip" ]; then
+                  echo "✅ 已连接 $masked 出口IP已变化"
+                  return 0
+                fi
+              fi
+              sleep 1
+            done
+            echo "❌ 节点失败,日志尾部:"
+            tail -8 /tmp/ovpn_try.log 2>/dev/null || true
+            sudo pkill -x openvpn || true
+            sudo ip link delete tun0 2>/dev/null || true
+            sleep 2
+            return 1
+          }
+
+          if [ -s /tmp/alive_nodes.txt ]; then
+            while read -r ip port proto cc; do
+              [ -z "$ip" ] && continue
+              if try_node "$proto" "$ip" "$port"; then connected=1; break; fi
+            done < /tmp/alive_nodes.txt
+          else
+            if try_node "" "" ""; then connected=1; fi
+          fi
+          if [ "$connected" != "1" ]; then
+            echo "❌ 所有家宽节点均连接失败"
+            exit 1
+          fi
+          sleep 3
+          echo "🌐 最终出口IP: $(curl -s --max-time 15 https://api.ip.sb/ip)"
+
       - name: Start Xvfb
         run: Xvfb :99 -ac &
       - name: Random delay
@@ -97,6 +228,11 @@ jobs:
           path: "*-*.png"
           retention-days: 7
           if-no-files-found: warn
+      - name: 🧽 清理 OpenVPN 与临时文件
+        if: always()
+        run: |
+          sudo pkill -x openvpn || true
+          sudo rm -f /tmp/base.ovpn /tmp/try.ovpn /tmp/ovpn_auth.txt /tmp/alive_nodes.txt /tmp/ovpn_*.log || true
       - name: Update time.txt / clear FORCE_RENEW
         if: always()
         run: |
