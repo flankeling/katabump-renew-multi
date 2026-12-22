@@ -90,15 +90,16 @@ jobs:
           OVPN_URL: ${{ secrets.OVPN_URL }}
         run: |
           python3 - <<'PYEOF'
-          import os, re, socket, concurrent.futures, requests
+          import os, re, socket, concurrent.futures, urllib.request
+          def fetch(url):
+              return urllib.request.urlopen(url, timeout=30).read().decode('utf-8', 'replace')
           nodes = []
           try:
-              text = requests.get(os.environ['HOMEIP_URL'], timeout=30).text
+              text = fetch(os.environ['HOMEIP_URL'])
               for idx, line in enumerate(text.splitlines(), 1):
                   m = re.match(r'\s*(\d{1,3}(?:\.\d{1,3}){3}):(\d+)\s+(\w+)\s+(\w+)', line)
                   if m:
                       pm = re.search(r'purity=(\d+)', line, re.I)
-                      gm = re.search(r'grade=([A-Za-z])', line, re.I)
                       score = float(pm.group(1)) if pm else -idx
                       nodes.append((m.group(1), int(m.group(2)), m.group(3).lower(),
                                     m.group(4).upper(), score))
@@ -106,7 +107,7 @@ jobs:
           except Exception as e:
               print(f'⚠️ 节点列表拉取失败: {e}')
           if not nodes:
-              ovpn = requests.get(os.environ['OVPN_URL'], timeout=30).text
+              ovpn = fetch(os.environ['OVPN_URL'])
               rm = re.search(r'^remote\s+(\d{1,3}(?:\.\d{1,3}){3})\s+(\d+)', ovpn, re.M)
               pm = re.search(r'^proto\s+(\w+)', ovpn, re.M)
               if not rm:
