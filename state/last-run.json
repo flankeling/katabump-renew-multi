@@ -1,25 +1,10 @@
 {
-  "ran_at": "2026-12-22T07:44:22+00:00",
-  "urgent": true,
+  "ran_at": "2026-12-22T19:25:38+00:00",
+  "urgent": false,
   "accounts": [
     {
-      "label": "bot1",
-      "status": "ERROR",
-      "expiry": null
-    },
-    {
-      "label": "bot2",
-      "status": "ERROR",
-      "expiry": null
-    },
-    {
-      "label": "bot3",
-      "status": "ERROR",
-      "expiry": null
-    },
-    {
-      "label": "bot4",
-      "status": "ERROR",
+      "label": "rinfox5",
+      "status": "RENEWED",
       "expiry": null
     }
   ]
