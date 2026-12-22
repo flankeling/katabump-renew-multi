@@ -92,7 +92,8 @@ jobs:
           python3 - <<'PYEOF'
           import os, re, socket, concurrent.futures, urllib.request
           def fetch(url):
-              return urllib.request.urlopen(url, timeout=30).read().decode('utf-8', 'replace')
+              req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+              return urllib.request.urlopen(req, timeout=30).read().decode('utf-8', 'replace')
           nodes = []
           try:
               text = fetch(os.environ['HOMEIP_URL'])
