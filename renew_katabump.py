@@ -750,6 +750,12 @@ def main():
     summary = header + "\n\n"
     summary += "\n\n".join([r['msg'] for r in results])
     logger.info(summary)
+    # 全部账号卡在 Turnstile：返回 42，交由工作流切换下一台家宽节点
+    all_turnstile_fail = (success_count == 0 and results and
+                          all('Turnstile 未通过' in r['msg'] for r in results))
+    if all_turnstile_fail and os.getenv('NODE_FAILOVER') == '1':
+        logger.warning('🔁 全部账号 Turnstile 未通过，触发工作流节点切换 (exit 42)')
+        sys.exit(42)
     send_tg(summary)
 
     sys.exit(0 if success_count == len(accounts) else 1)
