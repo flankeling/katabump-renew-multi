@@ -39,7 +39,7 @@ jobs:
     needs: pre-check
     if: needs.pre-check.outputs.should_run == 'true'
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 15
     env:
       ACCOUNTS: ${{ secrets.ACCOUNTS }}
       USERS_JSON: ${{ secrets.USERS_JSON }}
@@ -62,7 +62,7 @@ jobs:
           sudo apt-get install -y xvfb libnss3 libatk1.0-0 libatk-bridge2.0-0 \
             libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 \
             libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2 \
-            wget curl openvpn
+            wget curl openvpn xdotool
           # 确保 TUN 设备可用(GitHub Runner 默认可能缺失)
           sudo modprobe tun || true
           if [ ! -e /dev/net/tun ]; then

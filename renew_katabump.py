@@ -90,6 +90,177 @@ def setup_hy2_proxy():
         logger.warning(f"代理启动失败，回退直连: {e}")
     return ''
 
+# ===================== Turnstile (bot-hosting 验证过的系统级点击) =====================
+TURNSTILE_TOKEN_JS = """
+try { if (window.turnstile && window.turnstile.getResponse) {
+        var t = window.turnstile.getResponse(); if (t) return t; } } catch (e) {}
+var el = document.querySelector('input[name="cf-turnstile-response"]');
+return el ? (el.value || '') : '';
+"""
+
+TURNSTILE_EXISTS_JS = """
+return document.querySelector(
+    'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
+) !== null;
+"""
+
+TS_COORDS_JS = """
+function findWidget(root) {
+    var els = root.querySelectorAll(
+        'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
+    for (var i = 0; i < els.length; i++) {
+        var r = els[i].getBoundingClientRect();
+        if (r.width > 50 && r.height > 20) return els[i];
+    }
+    var all = root.querySelectorAll('*');
+    for (var j = 0; j < all.length; j++) {
+        if (all[j].shadowRoot) {
+            var f = findWidget(all[j].shadowRoot);
+            if (f) return f;
+        }
+    }
+    return null;
+}
+function boxFromTokenInput() {
+    var el = document.querySelector('input[name="cf-turnstile-response"]');
+    var cur = el ? el.parentElement : null;
+    for (var k = 0; k < 6 && cur; k++) {
+        var r = cur.getBoundingClientRect();
+        if (r.width > 100 && r.width < 600 && r.height > 30 && r.height < 140) return cur;
+        cur = cur.parentElement;
+    }
+    return null;
+}
+var hit = findWidget(document) || boxFromTokenInput();
+if (!hit) return null;
+var hr = hit.getBoundingClientRect();
+return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+"""
+
+
+def _js(driver, script, default=None, errors=None):
+    try:
+        result = driver.execute_script(script)
+        return default if result is None else result
+    except Exception as e:
+        if errors is not None:
+            errors.append(f"execute_script: {type(e).__name__}: {e}")
+        try:
+            r = driver.execute_cdp_cmd("Runtime.evaluate", {
+                "expression": "(function(){ " + script + " })()", "returnByValue": True})
+            val = (r or {}).get("result", {}).get("value")
+            return default if val is None else val
+        except Exception as e2:
+            if errors is not None:
+                errors.append(f"cdp.evaluate: {type(e2).__name__}: {e2}")
+            return default
+
+
+def _activate_window():
+    for cls in ["chrome", "chromium", "Chromium", "Chrome", "google-chrome"]:
+        try:
+            r = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls],
+                               capture_output=True, text=True, timeout=3)
+            wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
+            if wids:
+                subprocess.run(["xdotool", "windowactivate", "--sync", wids[0]],
+                               timeout=3, stderr=subprocess.DEVNULL)
+                time.sleep(0.2)
+                return
+        except Exception:
+            pass
+    try:
+        subprocess.run(["xdotool", "getactivewindow", "windowactivate"],
+                       timeout=3, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def _xdotool_click(x, y):
+    _activate_window()
+    try:
+        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)],
+                       timeout=3, stderr=subprocess.DEVNULL)
+        time.sleep(0.15)
+        subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+    except Exception:
+        os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
+
+
+def turnstile_token(driver):
+    tok = _js(driver, TURNSTILE_TOKEN_JS, "")
+    return tok if isinstance(tok, str) else ""
+
+
+def _click_turnstile_sys(driver, locate_timeout=10):
+    coords = None
+    errors = []
+    deadline = time.time() + locate_timeout
+    while time.time() < deadline:
+        coords = _js(driver, TS_COORDS_JS, None, errors)
+        if coords:
+            break
+        time.sleep(1)
+    if not coords:
+        logger.warning("⚠️ 无法定位 Turnstile 坐标")
+        return False
+    try:
+        wi = _js(driver, "return '' + (window.screenX || 0) + '|' + (window.screenY || 0) + '|' +"
+                         " window.outerHeight + '|' + window.innerHeight;", "")
+        parts = str(wi).split("|")
+        sx, sy = int(parts[0] or 0), int(parts[1] or 0)
+        bar = int(parts[2] or 800) - int(parts[3] or 768)
+        ax = int(coords["cx"]) + sx
+        ay = int(coords["cy"]) + sy + bar
+        logger.info(f"🖱️ 底层点击 Turnstile ({ax}, {ay})")
+        _xdotool_click(ax, ay)
+        time.sleep(3)
+        return True
+    except Exception as e:
+        logger.warning(f"⚠️ 底层点击失败: {e}")
+        return False
+
+
+def click_turnstile(driver):
+    if _click_turnstile_sys(driver):
+        return True
+    coords = _js(driver, TS_COORDS_JS)
+    if coords:
+        try:
+            driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+                "type": "mousePressed", "x": int(coords["cx"]), "y": int(coords["cy"]),
+                "button": "left", "clickCount": 1})
+            driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+                "type": "mouseReleased", "x": int(coords["cx"]), "y": int(coords["cy"]),
+                "button": "left", "clickCount": 1})
+            logger.info(f"🖱️ CDP 坐标点击 Turnstile ({coords['cx']},{coords['cy']})")
+            return True
+        except Exception as e:
+            logger.warning(f"⚠️ CDP 坐标点击失败: {e}")
+    return False
+
+
+def solve_turnstile(driver, timeout=45, first_wait=6, label=""):
+    if turnstile_token(driver):
+        return True
+    deadline = time.time() + timeout
+    next_click = time.time() + first_wait
+    clicks = 0
+    while time.time() < deadline:
+        if turnstile_token(driver):
+            logger.info(f"✅ {label} Turnstile 已通过 (token 有效)")
+            return True
+        if time.time() >= next_click:
+            clicks += 1
+            logger.info(f"🖱️ {label} 第 {clicks} 次点击 Turnstile 验证框...")
+            click_turnstile(driver)
+            next_click = time.time() + 10 + random.uniform(0, 3)
+        time.sleep(2)
+    ok = bool(turnstile_token(driver))
+    logger.warning(f"{'✅' if ok else '⚠️'} {label} Turnstile {'已通过' if ok else '超时'}")
+    return ok
+
+
 # ===================== 工具 =====================
 def rand_int(a, b): return random.randint(a, b)
 def sleep_ms(ms): time.sleep(ms / 1000)
@@ -279,48 +450,17 @@ class KataBumpRenew:
             return False
 
     def _handle_turnstile(self, context=""):
-        """Cloudflare Turnstile — 先点 iframe 内真实 checkbox，再等待 token 出现"""
-        try:
-            WebDriverWait(self.driver, 15).until(
-                EC.presence_of_element_located((By.CLASS_NAME, "cf-turnstile")))
-
-            clicked = self._click_turnstile_iframe()
-            if not clicked:
-                # fallback: offset click on the container (old method)
-                try:
-                    container = self.driver.find_element(By.CLASS_NAME, "cf-turnstile")
-                    size = container.size
-                    rand_x = -(size['width'] / 2) + (size['width'] * 0.12) + random.uniform(-5, 5)
-                    rand_y = random.uniform(-5, 5)
-                    actions = ActionChains(self.driver)
-                    actions.move_to_element(container)
-                    actions.pause(random.uniform(0.5, 0.8))
-                    actions.move_to_element_with_offset(container, rand_x, rand_y)
-                    actions.click_and_hold()
-                    actions.pause(random.uniform(0.1, 0.25))
-                    actions.release()
-                    actions.perform()
-                    logger.info(f"🖱️ {self.masked} [{context}] Turnstile 偏移点击 (fallback)")
-                except Exception as e:
-                    logger.warning(f"⚠️ {self.masked} [{context}] 偏移点击异常: {e}")
-
-            # 轮询 token (CF 有时延迟几秒才返回)
-            for _ in range(30):
-                try:
-                    token = self.driver.execute_script(
-                        'return document.querySelector("input[name=\'cf-turnstile-response\']").value;')
-                except Exception:
-                    token = None
-                if token and len(str(token)) > 20:
-                    logger.info(f"✅ {self.masked} [{context}] Turnstile 通过!")
-                    sleep_ms(1500 + random.random() * 1000)
-                    return True
-                sleep_ms(1000)
-            logger.warning(f"⚠️ {self.masked} [{context}] Turnstile 超时")
-            return False
-        except Exception as e:
-            logger.error(f"❌ {self.masked} [{context}] Turnstile 失败: {e}")
-            return False
+        """Cloudflare Turnstile — bot-hosting 验证过的系统级点击 + token 判定"""
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            if _js(self.driver, TURNSTILE_EXISTS_JS, False):
+                break
+            time.sleep(1)
+        ok = solve_turnstile(self.driver, timeout=45, first_wait=6,
+                             label=f"{self.masked} [{context}]")
+        if ok:
+            sleep_ms(1500 + random.random() * 1000)
+        return ok
 
     def _handle_altcha(self):
         """续期弹窗的 Altcha 验证 — checkbox click"""
@@ -351,27 +491,19 @@ class KataBumpRenew:
             raise Exception("未找到密码输入框")
         sleep_ms(2000 + random.random() * 1000)
 
-        # Turnstile：必须确认获得有效 token 后才能提交登录
+        # Turnstile：必须确认获得有效 token 后才能提交登录（1 轮，控制总时长）
         turnstile_ok = False
-        for captcha_attempt in range(1, 4):
-            logger.info(f"🔐 {self.masked} Turnstile 第 {captcha_attempt}/3 次尝试...")
+        for captcha_attempt in range(1, 2):
+            logger.info(f"🔐 {self.masked} Turnstile 第 {captcha_attempt}/1 次尝试...")
             if self._handle_turnstile("Login"):
                 turnstile_ok = True
                 break
 
             logger.warning(f"⚠️ {self.masked} Turnstile 未通过，本次不提交登录")
-            if captcha_attempt < 3:
-                self.driver.refresh()
-                sleep_ms(5000 + random.random() * 2000)
-                if not human_type(self.driver, "input#email", self.user):
-                    raise Exception("刷新后未找到邮箱输入框")
-                if not human_type(self.driver, "input#password", self.password):
-                    raise Exception("刷新后未找到密码输入框")
-                sleep_ms(1500 + random.random() * 1000)
 
         if not turnstile_ok:
             self.driver.save_screenshot(f"debug-captcha-{self.user.split('@')[0]}.png")
-            raise Exception("Turnstile 连续 3 次未通过，已停止登录提交")
+            raise Exception("Turnstile 未通过，已停止登录提交")
 
         # 登录
         logger.info(f"📤 {self.masked} 验证码已通过，提交登录...")
@@ -506,7 +638,7 @@ class KataBumpRenew:
             return False, f"❌ {self.masked}\n验证结果异常: {e}"
 
     def run(self):
-        max_retries = 3
+        max_retries = 1
         last_error = ""
         for attempt in range(max_retries):
             try:
