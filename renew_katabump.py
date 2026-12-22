@@ -716,6 +716,14 @@ def main():
         PROXY_SERVER = hy2_proxy
 
     accounts = load_accounts()
+    # 单次只测前 N 台：手动触发可传 account_limit，定时任务不传=全部
+    try:
+        _limit = int(os.getenv('ACCOUNT_LIMIT') or 0)
+    except ValueError:
+        _limit = 0
+    if _limit > 0 and len(accounts) > _limit:
+        logger.info(f"🧪 测试模式：只跑前 {_limit}/{len(accounts)} 个账号")
+        accounts = accounts[:_limit]
     if not accounts:
         logger.error("❌ 未配置账号")
         send_tg("❌ KataBump 续期失败\n未配置账号")
