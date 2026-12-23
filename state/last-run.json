@@ -1,25 +1,25 @@
 {
-  "ran_at": "2026-12-23T13:38:14+00:00",
-  "urgent": true,
+  "ran_at": "2026-12-23T13:44:51+00:00",
+  "urgent": false,
   "accounts": [
     {
       "label": "rinfox5",
-      "status": "ERROR",
+      "status": "NOT_DUE",
       "expiry": null
     },
     {
       "label": "0963",
-      "status": "ERROR",
+      "status": "NOT_DUE",
       "expiry": null
     },
     {
       "label": "kake11231",
-      "status": "ERROR",
+      "status": "NOT_DUE",
       "expiry": null
     },
     {
       "label": "qaq30",
-      "status": "UNKNOWN",
+      "status": "NOT_DUE",
       "expiry": null
     }
   ]
