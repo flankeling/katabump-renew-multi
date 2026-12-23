@@ -216,7 +216,7 @@ jobs:
               if not res:
                   print('1')
               else:
-                  bad = all(r.get('status') in ('ERROR', 'CAPTCHA', 'FATAL') for r in res)
+                  bad = any(r.get('status') in ('ERROR', 'CAPTCHA', 'FATAL', 'UNKNOWN') for r in res)
                   pwd_err = any('Incorrect password' in r.get('detail', '') or 'no account' in r.get('detail', '') for r in res)
                   print('1' if bad and not pwd_err else '0')
           except Exception:
