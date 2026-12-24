@@ -165,6 +165,7 @@ jobs:
           orig_ip=$(curl -s --max-time 10 https://api.ip.sb/ip || true)
           echo "🌐 原始出口IP: $(printf '%s' "$orig_ip" | mask)"
           n=0
+          success=0
           while read -r ip port proto cc; do
             [ -z "$ip" ] && continue
             [ "$n" -ge "$MAX_NODE_TRIES" ] && break
@@ -206,6 +207,7 @@ jobs:
             echo "📊 本节点续期脚本退出码: $rc"
             if [ "$rc" -eq 0 ]; then
               echo "✅ 全部账号正常，结束"
+              success=1
               break
             fi
             fail_all=$(python3 - <<'PYEOF'
@@ -235,7 +237,7 @@ jobs:
           done < /tmp/alive_nodes.txt
           sudo pkill -x openvpn || true
           sudo ip link delete tun0 2>/dev/null || true
-          if [ "$n" -ge "$MAX_NODE_TRIES" ]; then
+          if [ "$success" != "1" ]; then
             echo "❌ 已尝试 $n 台节点仍未通过"
             exit 1
           fi
