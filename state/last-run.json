@@ -1,10 +1,10 @@
 {
-  "ran_at": "2026-12-25T19:24:29+00:00",
+  "ran_at": "2026-12-26T07:24:35+00:00",
   "urgent": false,
   "accounts": [
     {
       "label": "rinfox5",
-      "status": "NOT_DUE",
+      "status": "RENEWED",
       "expiry": null
     },
     {
