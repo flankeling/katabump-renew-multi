@@ -156,7 +156,7 @@ jobs:
           OVPN_PASS: ${{ secrets.OVPN_PASS }}
         run: |
           set -u
-          MAX_NODE_TRIES=4
+          MAX_NODE_TRIES=3
           curl -fsSL "$OVPN_URL" -o /tmp/base.ovpn
           grep -q '^client' /tmp/base.ovpn || { echo "❌ ovpn 配置无效"; exit 1; }
           printf '%s\n%s\n' "${OVPN_USER:-vpn}" "${OVPN_PASS:-vpn}" > /tmp/ovpn_auth.txt
@@ -199,7 +199,7 @@ jobs:
               sleep 2
               continue
             fi
-            echo "✅ 已连接, 出口 $(printf '%s' "$new_ip" | mask)"
+            echo "✅ 已连接, 出口 $(printf '%s' "$new_ip" | mask)"; if ! curl -s --max-time 20 -o /dev/null https://dashboard.katabump.com/auth/login; then echo "❌ 本台隧道出口访问 dashboard 超时/失败，跳过本台换下一台（不跑账号）"; sudo pkill -x openvpn || true; sudo ip link delete tun0 2>/dev/null || true; sleep 2; continue; fi; echo "✅ 本台隧道出口可达 dashboard，开始跑账号"
             sleep 2
             rc=0
             xvfb-run --auto-servernum --server-args="-screen 0 1440x900x24" \
