@@ -1,5 +1,5 @@
 {
-  "ran_at": "2027-01-01T20:57:01+00:00",
+  "ran_at": "2027-01-02T07:52:00+00:00",
   "urgent": false,
   "accounts": [
     {
@@ -9,17 +9,17 @@
     },
     {
       "label": "0963",
-      "status": "NOT_DUE",
+      "status": "RENEWED",
       "expiry": null
     },
     {
       "label": "kake11231",
-      "status": "NOT_DUE",
+      "status": "RENEWED",
       "expiry": null
     },
     {
       "label": "qaq30",
-      "status": "NOT_DUE",
+      "status": "RENEWED",
       "expiry": null
     }
   ]
